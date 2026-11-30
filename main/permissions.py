@@ -10,7 +10,8 @@ class IsPortfolioOwnerOrReadOnly(BasePermission):
     not IsAdminUser (that checks is_staff, our owner rule is is_superuser).
     """
 
-    message = "Only the portfolio owner can change experiences."
+    # Generic wording: this class now guards both Experience and Education.
+    message = "Only the portfolio owner can change portfolio content."
 
     def has_permission(self, request, view):
         return request.method in SAFE_METHODS or request.user.is_superuser
