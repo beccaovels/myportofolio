@@ -8,7 +8,7 @@ from rest_framework import status
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APIClient, APITestCase
 
-from main.models import Experience, Skill
+from main.models import Education, Experience, Skill
 
 
 class ExperienceAPITest(APITestCase):
@@ -472,3 +472,152 @@ class TokenAuthAPITest(APITestCase):
         # Local settings (PRODUCTION=False) allow every origin.
         response = self.client.get(self.list_url, HTTP_ORIGIN="http://localhost:53000")
         self.assertEqual(response.headers.get("Access-Control-Allow-Origin"), "*")
+
+
+class EducationAPITest(APITestCase):
+    """Assignment 9: Education endpoints used by the Flutter app.
+
+    Writes use a real token header (not force_authenticate), because that's
+    exactly what the mobile app sends: Authorization: Token <key>.
+    """
+
+    def setUp(self):
+        self.owner = User.objects.create_superuser(
+            username="owner", password="test-password", email="owner@example.com",
+        )
+        self.visitor = User.objects.create_user(username="visitor", password="test-password")
+        self.owner_token = Token.objects.create(user=self.owner).key
+        self.visitor_token = Token.objects.create(user=self.visitor).key
+        self.education = Education.objects.create(
+            institution="Universitas Indonesia",
+            program="S1 Ilmu Komputer KKI",
+            level="university",
+            description="Computer Science undergraduate.",
+            started_at="2025-08-18",
+        )
+        self.list_url = reverse("api:education-list")
+        self.detail_url = reverse("api:education-detail", args=[self.education.id])
+        self.payload = {
+            "institution": "SMA Negeri 1",
+            "program": None,
+            "level": "high_school",
+            "description": "Science stream, student council.",
+            "logo": None,
+            "started_at": "2022-07-11",
+            "ended_at": "2025-05-30",
+        }
+
+    def _auth(self, token):
+        # token=None clears the header, i.e. an anonymous request.
+        if token is None:
+            self.client.credentials()
+        else:
+            self.client.credentials(HTTP_AUTHORIZATION=f"Token {token}")
+
+    def _assert_unchanged(self):
+        self.assertEqual(Education.objects.count(), 1)
+        self.education.refresh_from_db()
+        self.assertEqual(self.education.institution, "Universitas Indonesia")
+
+    def test_public_list_and_detail(self):
+        response = self.client.get(self.list_url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        item = response.data[0]
+        self.assertEqual(item["id"], str(self.education.id))
+        self.assertEqual(item["level"], "university")
+        # DateField -> plain "YYYY-MM-DD", which the Flutter model parses.
+        self.assertEqual(item["started_at"], "2025-08-18")
+        self.assertIsNone(item["ended_at"])
+        self.assertIsNone(item["logo"])
+        detail = self.client.get(self.detail_url)
+        self.assertEqual(detail.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail.data["program"], "S1 Ilmu Komputer KKI")
+
+    def test_missing_education(self):
+        url = reverse("api:education-detail", args=[uuid.uuid4()])
+        self.assertEqual(self.client.get(url).status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_owner_can_create_with_token(self):
+        self._auth(self.owner_token)
+        response = self.client.post(self.list_url, self.payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(Education.objects.count(), 2)
+        self.assertEqual(response.data["level"], "high_school")
+        self.assertEqual(response.data["started_at"], "2022-07-11")
+        self.assertIsNone(response.data["program"])
+
+    def test_client_cannot_choose_id(self):
+        self._auth(self.owner_token)
+        forced = str(uuid.uuid4())
+        response = self.client.post(self.list_url, {**self.payload, "id": forced}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertNotEqual(response.data["id"], forced)
+
+    def test_owner_can_patch_and_delete_with_token(self):
+        self._auth(self.owner_token)
+        response = self.client.patch(self.detail_url, {"program": "S1 Sistem Informasi"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.education.refresh_from_db()
+        self.assertEqual(self.education.program, "S1 Sistem Informasi")
+        # PATCH leaves fields that weren't sent untouched.
+        self.assertEqual(self.education.institution, "Universitas Indonesia")
+
+        response = self.client.delete(self.detail_url)
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(Education.objects.filter(pk=self.education.pk).exists())
+
+    def test_anonymous_gets_401_and_visitor_gets_403(self):
+        for token, expected in ((None, 401), (self.visitor_token, 403)):
+            self._auth(token)
+            self.assertEqual(self.client.post(self.list_url, self.payload, format="json").status_code, expected)
+            self.assertEqual(self.client.patch(self.detail_url, {"institution": "Hacked"}, format="json").status_code, expected)
+            self.assertEqual(self.client.delete(self.detail_url).status_code, expected)
+        self._assert_unchanged()
+
+    def test_invalid_token_gets_401(self):
+        self._auth("not-a-real-token")
+        response = self.client.post(self.list_url, self.payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self._assert_unchanged()
+
+    def test_end_date_before_start_is_rejected(self):
+        self._auth(self.owner_token)
+        bad = {**self.payload, "ended_at": "2021-01-01"}
+        response = self.client.post(self.list_url, bad, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("ended_at", response.data)
+        # PATCH with only ended_at is compared with the stored started_at.
+        response = self.client.patch(self.detail_url, {"ended_at": "2020-01-01"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.education.refresh_from_db()
+        self.assertIsNone(self.education.ended_at)
+        self._assert_unchanged()
+
+    def test_datetime_string_and_label_level_are_rejected(self):
+        # The two bugs a naive Flutter model would hit: a UTC datetime
+        # instead of a date, and the display label instead of the key.
+        self._auth(self.owner_token)
+        response = self.client.post(
+            self.list_url, {**self.payload, "started_at": "2022-07-10T17:00:00.000Z"}, format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("started_at", response.data)
+        response = self.client.post(self.list_url, {**self.payload, "level": "High School"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("level", response.data)
+        self._assert_unchanged()
+
+    def test_html_is_stripped_and_empty_program_becomes_null(self):
+        self._auth(self.owner_token)
+        response = self.client.post(
+            self.list_url,
+            {**self.payload, "institution": "<b>SMA Negeri 1</b>", "program": "  "},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["institution"], "SMA Negeri 1")
+        self.assertIsNone(response.data["program"])
+        response = self.client.post(
+            self.list_url, {**self.payload, "institution": "<script></script>"}, format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
